@@ -6,14 +6,23 @@
 const http = require('http');
 const crypto = require('crypto');
 
-// 兼容 Render / Uppcoder 等平台的 PORT 环境变量
-const PORT = Number(process.env.PORT || process.env.APP_PORT) || 8080;
+// 兼容 NobleHost / Render / Uppcoder 等平台的端口环境变量
+const PORT = Number(process.env.SERVER_PORT || process.env.PORT || process.env.APP_PORT) || 8080;
 const MAX_PLAYERS = 4;
 const ROOM_TTL = 2 * 60 * 60 * 1000;
 const MAX_MSG = 4096;
 const ROOM_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
+// 下发校验参数：与客户端 LAN_GUARD 同量级，服务端做转发前的兜底
+const MAX_TOP_KMH = 352;          // 客户端车辆极速上限（CARS 最大值）
+const SPEED_SLACK = 1.25;         // 氮气/弹射余量，与客户端 speedSlack 对齐
+const MAX_JUMP_M = 200;           // 单条 state 允许的最大位移（米），超过即丢弃
+const STATE_RATE = 16;            // 每连接每秒最多转发的 state 条数（客户端 12.5Hz）
+const CLOCK_SLACK = 45;           // 客户端完赛时间与服务端计时允许偏差（秒）
+const STALE_MS = 90 * 1000;       // 超过此时长无任何消息的连接判定掉线
+
 const rooms = new Map();
+const clients = new Set();        // 全部 WebSocket，用于心跳清理
 
 function now() { return Date.now(); }
 
@@ -38,6 +47,12 @@ function touch(room) { room.lastActive = now(); }
 function sendJson(ws, obj) {
   if (ws.readyState !== 1) return;
   try { ws.send(JSON.stringify(obj)); } catch (_) {}
+}
+
+function clampNum(v, lo, hi) {
+  const n = Number(v);
+  if (!isFinite(n)) return 0;
+  return Math.max(lo, Math.min(hi, n));
 }
 
 function encodeFrame(text) {
@@ -130,6 +145,10 @@ function createWs(socket) {
 function attachWs(ws) {
   ws.room = null;
   ws.playerId = null;
+  ws.lastSeen = now();
+  ws._rate = { sec: 0, n: 0 };
+  ws._lastPos = null;
+  clients.add(ws);
   ws.on('message', (raw) => {
     if (raw.length > MAX_MSG) return;
     let msg;
@@ -137,7 +156,7 @@ function attachWs(ws) {
     if (!msg || typeof msg.t !== 'string') return;
     handle(ws, msg);
   });
-  ws.on('close', () => cleanup(ws));
+  ws.on('close', () => { clients.delete(ws); cleanup(ws); });
 }
 
 function broadcast(room, msg, exceptWs) {
@@ -215,7 +234,47 @@ function handle(ws, msg) {
       if (!room) return;
       if (String(msg.id || '') !== ws.playerId) return;
       touch(room);
-      broadcast(room, msg, ws);
+      ws.lastSeen = now();
+      // 限流：每连接每秒最多 STATE_RATE 条，超出丢弃（客户端本身 12.5Hz）
+      const sec = Math.floor(now() / 1000);
+      const r = ws._rate;
+      if (sec !== r.sec) { r.sec = sec; r.n = 0; }
+      if (r.n >= STATE_RATE) return;
+      r.n++;
+      // 下发校验：数值必须有限，速度不超物理上限，位移不超单帧极限
+      const v = Number(msg.v);
+      if (!isFinite(v) || v < 0 || v > MAX_TOP_KMH * SPEED_SLACK) return;
+      const x = Number(msg.x), z = Number(msg.z);
+      if (!isFinite(x) || !isFinite(z)) return;
+      const lp = ws._lastPos;
+      if (lp && (Math.abs(x - lp.x) > MAX_JUMP_M || Math.abs(z - lp.z) > MAX_JUMP_M)) return;
+      ws._lastPos = { x, z };
+      // 收敛后再广播，防止异常值扩散到其他端
+      broadcast(room, {
+        t: 'state', id: msg.id,
+        x: clampNum(x, -1e5, 1e5), y: clampNum(msg.y, -1e4, 1e4), z: clampNum(z, -1e5, 1e5),
+        h: clampNum(msg.h, -1e5, 1e5), v: Math.round(clampNum(v, 0, MAX_TOP_KMH * SPEED_SLACK)),
+        lap: Math.max(0, Math.floor(Number(msg.lap) || 0)),
+        pr: clampNum(msg.pr, 0, 1),
+      }, ws);
+      break;
+    }
+    case 'pause': {
+      if (!room) return;
+      if (String(msg.id || '') !== ws.playerId) return;
+      if (msg.on !== true && msg.on !== false) return;
+      touch(room);
+      ws.lastSeen = now();
+      broadcast(room, { t: 'pause', id: ws.playerId, on: msg.on === true, host: room.host === ws.playerId }, ws);
+      break;
+    }
+    case 'restart': {
+      if (!room) return;
+      if (room.host !== ws.playerId) return;
+      touch(room);
+      ws.lastSeen = now();
+      room.race = null;   // 重开重置比赛时钟
+      broadcast(room, { t: 'restart', id: ws.playerId, map: String(msg.map || '') }, ws);
       break;
     }
     case 'start': {
@@ -223,14 +282,37 @@ function handle(ws, msg) {
       if (room.host !== ws.playerId) return;
       if (room.players.size < 2) { sendJson(ws, { t: 'error', code: 'need_more', msg: '至少需要 2 名玩家' }); return; }
       touch(room);
-      broadcast(room, { t: 'start', id: ws.playerId, map: String(msg.map || '') }, ws);
+      ws.lastSeen = now();
+      // 服务端挂起比赛时钟，作为完赛成绩的交叉校验基准
+      room.race = { map: String(msg.map || ''), t0: now(), finished: [] };
+      broadcast(room, { t: 'start', id: ws.playerId, map: room.race.map, ts: room.race.t0 }, ws);
       break;
     }
     case 'finish': {
       if (!room) return;
       if (String(msg.id || '') !== ws.playerId) return;
       touch(room);
-      broadcast(room, msg, ws);
+      ws.lastSeen = now();
+      const race = room.race;
+      if (!race) { broadcast(room, msg, ws); break; }
+      const elapsed = (now() - race.t0) / 1000;
+      const ct = Number(msg.time);
+      // 交叉校验：服务端计时与客户端自报时间偏差过大，视为异常成绩拒收
+      if (!isFinite(elapsed) || elapsed <= 0) return;
+      if (isFinite(ct) && Math.abs(ct - elapsed) > CLOCK_SLACK) {
+        sendJson(ws, { t: 'reject', id: ws.playerId });
+        return;
+      }
+      race.finished.push({ id: ws.playerId, name: String(msg.name || '玩家').slice(0, 12),
+        time: Math.round(elapsed * 100) / 100 });
+      race.finished.sort((a, b) => a.time - b.time);
+      broadcast(room, { t: 'finish', id: ws.playerId, name: msg.name, car: msg.car,
+        time: race.finished[race.finished.length - 1].time, order: race.finished }, ws);
+      // 全员完赛：广播最终排名
+      if (race.finished.length >= room.players.size) {
+        broadcast(room, { t: 'raceover', order: race.finished });
+        room.race = null;
+      }
       break;
     }
     case 'board': {
@@ -273,12 +355,22 @@ function removeClient(ws) {
     room.players.delete(ws.playerId);
     broadcast(room, { t: 'bye', id: ws.playerId });
   }
+  // 房主退出：房间直接解散，剩余成员收到通知回联机主页
+  if (room.host === ws.playerId && room.players.size > 0) {
+    for (const c of room.clients) {
+      sendJson(c, { t: 'room_gone', msg: '房主已离开，房间已解散' });
+      c.room = null;
+      c.playerId = null;
+    }
+    rooms.delete(room.code);
+    return;
+  }
   if (room.players.size === 0) {
     room.emptySince = now();
   } else {
     room.emptySince = 0;
+    pushRoster(room);
   }
-  pushRoster(room);
 }
 
 function cleanup(ws) {
@@ -289,6 +381,10 @@ function cleanup(ws) {
 
 setInterval(() => {
   const t = now();
+  // 心跳清理：长时间无任何消息的连接直接断开，触发房间名单更新
+  for (const ws of clients) {
+    if (ws.readyState === 1 && t - ws.lastSeen > STALE_MS) ws.close();
+  }
   for (const [code, room] of rooms) {
     if (room.players.size === 0 && t - (room.emptySince || room.lastActive) > ROOM_TTL) rooms.delete(code);
     else if (t - room.lastActive > ROOM_TTL) rooms.delete(code);
