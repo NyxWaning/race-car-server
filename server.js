@@ -187,6 +187,25 @@ function maybeGo(room) {
   broadcast(room, { t: 'go', map: race.map, ts: race.go });
 }
 
+// 服务器定频下发：聚合全体玩家位置快照，每连接剔除自己的 id，并带服务器计时 elapsed
+function pushSnap(room) {
+  const race = room.race;
+  if (!race || !race.go) return;
+  if (room.players.size === 0) return;
+  const base = { t: 'snap', ts: now(), elapsed: (now() - race.go) / 1000 };
+  for (const client of room.clients) {
+    const list = [];
+    for (const pid in race.pose) {
+      if (pid === client.playerId) continue;
+      const p = race.pose[pid];
+      if (!p) continue;
+      list.push({ id: pid, x: p.x, y: p.y, z: p.z, h: p.h, v: p.v, lap: p.lap, pr: p.pr });
+    }
+    if (!list.length) continue;
+    sendJson(client, Object.assign({ players: list }, base));
+  }
+}
+
 function handle(ws, msg) {
   const room = ws.room;
   switch (msg.t) {
@@ -259,14 +278,15 @@ function handle(ws, msg) {
       const lp = ws._lastPos;
       if (lp && (Math.abs(x - lp.x) > MAX_JUMP_M || Math.abs(z - lp.z) > MAX_JUMP_M)) return;
       ws._lastPos = { x, z };
-      // 收敛后再广播，防止异常值扩散到其他端
-      broadcast(room, {
-        t: 'state', id: msg.id,
-        x: clampNum(x, -1e5, 1e5), y: clampNum(msg.y, -1e4, 1e4), z: clampNum(z, -1e5, 1e5),
-        h: clampNum(msg.h, -1e5, 1e5), v: Math.round(clampNum(v, 0, MAX_TOP_KMH * SPEED_SLACK)),
-        lap: Math.max(0, Math.floor(Number(msg.lap) || 0)),
-        pr: clampNum(msg.pr, 0, 1),
-      }, ws);
+      // 位置聚合到 race.pose，由 snap 定时器统一 0.1s 下发，不来回一条转一条
+      const race = room.race;
+      if (race) {
+        race.pose[ws.playerId] = {
+          x: clampNum(x, -1e5, 1e5), y: clampNum(msg.y, -1e4, 1e4), z: clampNum(z, -1e5, 1e5),
+          h: clampNum(msg.h, -1e5, 1e5), v: Math.round(clampNum(v, 0, MAX_TOP_KMH * SPEED_SLACK)),
+          lap: Math.max(0, Math.floor(Number(msg.lap) || 0)), pr: clampNum(msg.pr, 0, 1),
+        };
+      }
       break;
     }
     case 'pause': {
@@ -284,7 +304,7 @@ function handle(ws, msg) {
       touch(room);
       ws.lastSeen = now();
       // 重开同样走就绪收集：全员确认后再统一发 go
-      room.race = { map: String(msg.map || ''), t0: now(), go: 0, finished: [], ready: new Set() };
+      room.race = { map: String(msg.map || ''), t0: now(), go: 0, finished: [], ready: new Set(), pose: {} };
       broadcast(room, { t: 'start', id: ws.playerId, map: room.race.map, ts: room.race.t0 }, ws);
       break;
     }
@@ -295,7 +315,7 @@ function handle(ws, msg) {
       touch(room);
       ws.lastSeen = now();
       // 服务端挂起比赛时钟，广播 start 让全员进入就绪态；等 ready 收齐后由 go 统一开赛
-      room.race = { map: String(msg.map || ''), t0: now(), go: 0, finished: [], ready: new Set() };
+      room.race = { map: String(msg.map || ''), t0: now(), go: 0, finished: [], ready: new Set(), pose: {} };
       broadcast(room, { t: 'start', id: ws.playerId, map: room.race.map, ts: room.race.t0 }, ws);
       maybeGo(room);   // 若只有房主一人仍需等全员，由 ready/离开再次触发
       break;
@@ -431,6 +451,13 @@ setInterval(() => {
     else if (t - room.lastActive > ROOM_TTL) rooms.delete(code);
   }
 }, 60 * 1000).unref();
+
+// 服务器定频下发车辆位置快照：比赛进行中每 0.1s 聚合广播一次（携服务器计时 elapsed）
+setInterval(() => {
+  for (const room of rooms.values()) {
+    if (room.race && room.race.go && room.players.size > 0) pushSnap(room);
+  }
+}, 100).unref();
 
 const server = http.createServer((req, res) => {
   if (req.url === '/health' || req.url === '/') {
