@@ -177,6 +177,16 @@ function pushRoster(room) {
   broadcast(room, { t: 'roster', players: rosterOf(room) });
 }
 
+// 就绪收集：全员（当前仍在房的玩家）都 ready 且未 go 过 → 广播 go，统一起跑
+function maybeGo(room) {
+  const race = room.race;
+  if (!race || race.go) return;
+  if (race.ready.size < room.players.size) return;
+  race.go = now();
+  race.t0 = race.go;   // 起跑以 go 时刻为计时基准
+  broadcast(room, { t: 'go', map: race.map, ts: race.go });
+}
+
 function handle(ws, msg) {
   const room = ws.room;
   switch (msg.t) {
@@ -212,7 +222,7 @@ function handle(ws, msg) {
       ws.room = target;
       ws.playerId = id;
       const isHost = target.host === id;
-      target.players.set(id, { id, name, car, host: isHost });
+      target.players.set(id, { id, name, car, host: isHost, joinAt: now() });
       target.clients.add(ws);
       target.emptySince = 0;
       touch(target);
@@ -273,8 +283,9 @@ function handle(ws, msg) {
       if (room.host !== ws.playerId) return;
       touch(room);
       ws.lastSeen = now();
-      room.race = null;   // 重开重置比赛时钟
-      broadcast(room, { t: 'restart', id: ws.playerId, map: String(msg.map || '') }, ws);
+      // 重开同样走就绪收集：全员确认后再统一发 go
+      room.race = { map: String(msg.map || ''), t0: now(), go: 0, finished: [], ready: new Set() };
+      broadcast(room, { t: 'start', id: ws.playerId, map: room.race.map, ts: room.race.t0 }, ws);
       break;
     }
     case 'start': {
@@ -283,9 +294,21 @@ function handle(ws, msg) {
       if (room.players.size < 2) { sendJson(ws, { t: 'error', code: 'need_more', msg: '至少需要 2 名玩家' }); return; }
       touch(room);
       ws.lastSeen = now();
-      // 服务端挂起比赛时钟，作为完赛成绩的交叉校验基准
-      room.race = { map: String(msg.map || ''), t0: now(), finished: [] };
+      // 服务端挂起比赛时钟，广播 start 让全员进入就绪态；等 ready 收齐后由 go 统一开赛
+      room.race = { map: String(msg.map || ''), t0: now(), go: 0, finished: [], ready: new Set() };
       broadcast(room, { t: 'start', id: ws.playerId, map: room.race.map, ts: room.race.t0 }, ws);
+      maybeGo(room);   // 若只有房主一人仍需等全员，由 ready/离开再次触发
+      break;
+    }
+    case 'ready': {
+      if (!room) return;
+      if (String(msg.id || '') !== ws.playerId) return;
+      touch(room);
+      ws.lastSeen = now();
+      const race = room.race;
+      if (!race || race.go) return;
+      race.ready.add(ws.playerId);
+      maybeGo(room);
       break;
     }
     case 'finish': {
@@ -295,7 +318,7 @@ function handle(ws, msg) {
       ws.lastSeen = now();
       const race = room.race;
       if (!race) { broadcast(room, msg, ws); break; }
-      const elapsed = (now() - race.t0) / 1000;
+      const elapsed = (now() - race.go) / 1000;
       const ct = Number(msg.time);
       // 交叉校验：服务端计时与客户端自报时间偏差过大，视为异常成绩拒收
       if (!isFinite(elapsed) || elapsed <= 0) return;
@@ -324,7 +347,11 @@ function handle(ws, msg) {
       break;
     }
     case 'leave': {
-      removeClient(ws);
+      removeClient(ws, false);
+      break;
+    }
+    case 'dissolve': {
+      if (room && room.host === ws.playerId) removeClient(ws, true);
       break;
     }
     default:
@@ -346,7 +373,7 @@ function sanitizeBoard(board) {
   return out;
 }
 
-function removeClient(ws) {
+function removeClient(ws, dissolveRoom) {
   const room = ws.room;
   if (!room) return;
   ws.room = null;
@@ -355,20 +382,34 @@ function removeClient(ws) {
     room.players.delete(ws.playerId);
     broadcast(room, { t: 'bye', id: ws.playerId });
   }
-  // 房主退出：房间直接解散，剩余成员收到通知回联机主页
-  if (room.host === ws.playerId && room.players.size > 0) {
+  // 房主主动解散房间：全员踢出、房间删除，无继承
+  if (dissolveRoom) {
     for (const c of room.clients) {
-      sendJson(c, { t: 'room_gone', msg: '房主已离开，房间已解散' });
+      sendJson(c, { t: 'room_gone', msg: '房主已关闭房间' });
       c.room = null;
       c.playerId = null;
     }
     rooms.delete(room.code);
     return;
   }
+  // 房主离开（退出/掉线）且房间还有其他玩家：房主转让给加入最早的玩家，房间保留
+  if (room.host === ws.playerId && room.players.size > 0) {
+    const list = [...room.players.entries()];
+    list.sort((a, b) => a[1].joinAt - b[1].joinAt);
+    const next = list[0][0];
+    room.host = next;
+    room.players.get(next).host = true;
+    broadcast(room, { t: 'host_change', host: next, from: ws.playerId });
+    pushRoster(room);
+    return;
+  }
   if (room.players.size === 0) {
     room.emptySince = now();
   } else {
     room.emptySince = 0;
+    // 还在等全员就绪时有人离开：重新判断剩余玩家是否齐全，避免永远等不到 go
+    const race = room.race;
+    if (race && !race.go) { race.ready.delete(ws.playerId); maybeGo(room); }
     pushRoster(room);
   }
 }
