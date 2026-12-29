@@ -14,8 +14,8 @@ const MAX_MSG = 4096;
 const ROOM_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 // 下发校验参数：与客户端 LAN_GUARD 同量级，服务端做转发前的兜底
-const MAX_TOP_KMH = 352;          // 客户端车辆极速上限（CARS 最大值）
-const SPEED_SLACK = 1.25;         // 氮气/弹射余量，与客户端 speedSlack 对齐
+const MAX_SPEED_MS = 455;         // 速度限速上限（米/秒），与客户端 maxSpeedMS 对齐
+const MAX_TOP_KMH = MAX_SPEED_MS * 3.6;  // 换算 km/h，供 state 速度校验/钳位
 const MAX_JUMP_M = 200;           // 单条 state 允许的最大位移（米），超过即丢弃
 const STATE_RATE = 16;            // 每连接每秒最多转发的 state 条数（客户端 12.5Hz）
 const CLOCK_SLACK = 45;           // 客户端完赛时间与服务端计时允许偏差（秒）
@@ -188,11 +188,18 @@ function maybeGo(room) {
 }
 
 // 服务器定频下发：聚合全体玩家位置快照，每连接剔除自己的 id，并带服务器计时 elapsed
+// 排名由服务器统一计算：按 lap+pr 降序排全员，客户端不再本地比较
 function pushSnap(room) {
   const race = room.race;
   if (!race || !race.go) return;
   if (room.players.size === 0) return;
-  const base = { t: 'snap', ts: now(), elapsed: (now() - race.go) / 1000 };
+  // 全员进度：在房玩家都纳入；还没上报过位置的按 lap=0/pr=0 排最后
+  const prog = pid => {
+    const p = race.pose[pid];
+    return p ? p.lap + p.pr : 0;
+  };
+  const ranks = [...room.players.keys()].sort((a, b) => prog(b) - prog(a));
+  const base = { t: 'snap', ts: now(), elapsed: (now() - race.go) / 1000, ranks };
   for (const client of room.clients) {
     const list = [];
     for (const pid in race.pose) {
@@ -201,7 +208,7 @@ function pushSnap(room) {
       if (!p) continue;
       list.push({ id: pid, x: p.x, y: p.y, z: p.z, h: p.h, v: p.v, lap: p.lap, pr: p.pr });
     }
-    if (!list.length) continue;
+    // 即使暂时没有对手位置也照发（携带 ranks），保证自己的名次始终有权威来源
     sendJson(client, Object.assign({ players: list }, base));
   }
 }
@@ -272,7 +279,7 @@ function handle(ws, msg) {
       r.n++;
       // 下发校验：数值必须有限，速度不超物理上限，位移不超单帧极限
       const v = Number(msg.v);
-      if (!isFinite(v) || v < 0 || v > MAX_TOP_KMH * SPEED_SLACK) return;
+      if (!isFinite(v) || v < 0 || v > MAX_TOP_KMH) return;
       const x = Number(msg.x), z = Number(msg.z);
       if (!isFinite(x) || !isFinite(z)) return;
       const lp = ws._lastPos;
@@ -283,7 +290,7 @@ function handle(ws, msg) {
       if (race) {
         race.pose[ws.playerId] = {
           x: clampNum(x, -1e5, 1e5), y: clampNum(msg.y, -1e4, 1e4), z: clampNum(z, -1e5, 1e5),
-          h: clampNum(msg.h, -1e5, 1e5), v: Math.round(clampNum(v, 0, MAX_TOP_KMH * SPEED_SLACK)),
+          h: clampNum(msg.h, -1e5, 1e5), v: Math.round(clampNum(v, 0, MAX_TOP_KMH)),
           lap: Math.max(0, Math.floor(Number(msg.lap) || 0)), pr: clampNum(msg.pr, 0, 1),
         };
       }
@@ -364,6 +371,15 @@ function handle(ws, msg) {
       if (!msg.board || typeof msg.board !== 'object') return;
       touch(room);
       broadcast(room, { t: 'board', board: sanitizeBoard(msg.board) }, ws);
+      break;
+    }
+    case 'quit': {
+      // 房主退出比赛回房间 → 通知其他成员一起退回房间（不离开房间）
+      if (!room) return;
+      if (room.host !== ws.playerId) return;
+      touch(room);
+      ws.lastSeen = now();
+      broadcast(room, { t: 'quit', id: ws.playerId }, ws);
       break;
     }
     case 'leave': {
