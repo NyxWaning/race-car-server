@@ -19,6 +19,13 @@ const MAX_TOP_KMH = MAX_SPEED_MS * 3.6;  // 换算 km/h，供 state 速度校验
 const MAX_JUMP_M = 200;           // 单条 state 允许的最大位移（米），超过即丢弃
 const STATE_RATE = 16;            // 每连接每秒最多转发的 state 条数（客户端 12.5Hz）
 const CLOCK_SLACK = 45;           // 客户端完赛时间与服务端计时允许偏差（秒）
+
+// 比赛已耗时（秒）：房主暂停（全员暂停）期间计时冻结，成员个人暂停不影响
+// race.pausedMs = 已结算的暂停毫秒；race.pausedSince = 当前暂停段起点（0 = 未暂停）
+function raceElapsed(race, t) {
+  if (!race || !race.go) return 0;
+  return (t - race.go - race.pausedMs - (race.pausedSince ? t - race.pausedSince : 0)) / 1000;
+}
 const STALE_MS = 90 * 1000;       // 超过此时长无任何消息的连接判定掉线
 
 const rooms = new Map();
@@ -199,7 +206,7 @@ function pushSnap(room) {
     return p ? p.lap + p.pr : 0;
   };
   const ranks = [...room.players.keys()].sort((a, b) => prog(b) - prog(a));
-  const base = { t: 'snap', ts: now(), elapsed: (now() - race.go) / 1000, ranks };
+  const base = { t: 'snap', ts: now(), elapsed: raceElapsed(race, now()), ranks };
   for (const client of room.clients) {
     const list = [];
     for (const pid in race.pose) {
@@ -302,6 +309,15 @@ function handle(ws, msg) {
       if (msg.on !== true && msg.on !== false) return;
       touch(room);
       ws.lastSeen = now();
+      // 房主暂停 = 全员暂停：冻结比赛计时；成员个人暂停只是提示，计时照走
+      if (room.race && room.host === ws.playerId) {
+        const t = now();
+        if (msg.on === true && !room.race.pausedSince) room.race.pausedSince = t;
+        else if (msg.on === false && room.race.pausedSince) {
+          room.race.pausedMs += t - room.race.pausedSince;
+          room.race.pausedSince = 0;
+        }
+      }
       broadcast(room, { t: 'pause', id: ws.playerId, on: msg.on === true, host: room.host === ws.playerId }, ws);
       break;
     }
@@ -311,7 +327,7 @@ function handle(ws, msg) {
       touch(room);
       ws.lastSeen = now();
       // 重开同样走就绪收集：全员确认后再统一发 go
-      room.race = { map: String(msg.map || ''), t0: now(), go: 0, finished: [], ready: new Set(), pose: {} };
+      room.race = { map: String(msg.map || ''), t0: now(), go: 0, finished: [], ready: new Set(), pose: {}, pausedMs: 0, pausedSince: 0 };
       broadcast(room, { t: 'start', id: ws.playerId, map: room.race.map, ts: room.race.t0 }, ws);
       break;
     }
@@ -322,7 +338,7 @@ function handle(ws, msg) {
       touch(room);
       ws.lastSeen = now();
       // 服务端挂起比赛时钟，广播 start 让全员进入就绪态；等 ready 收齐后由 go 统一开赛
-      room.race = { map: String(msg.map || ''), t0: now(), go: 0, finished: [], ready: new Set(), pose: {} };
+      room.race = { map: String(msg.map || ''), t0: now(), go: 0, finished: [], ready: new Set(), pose: {}, pausedMs: 0, pausedSince: 0 };
       broadcast(room, { t: 'start', id: ws.playerId, map: room.race.map, ts: room.race.t0 }, ws);
       maybeGo(room);   // 若只有房主一人仍需等全员，由 ready/离开再次触发
       break;
@@ -345,7 +361,7 @@ function handle(ws, msg) {
       ws.lastSeen = now();
       const race = room.race;
       if (!race) { broadcast(room, msg, ws); break; }
-      const elapsed = (now() - race.go) / 1000;
+      const elapsed = raceElapsed(race, now());
       const ct = Number(msg.time);
       // 交叉校验：服务端计时与客户端自报时间偏差过大，视为异常成绩拒收
       if (!isFinite(elapsed) || elapsed <= 0) return;
