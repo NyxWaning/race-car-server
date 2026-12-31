@@ -413,7 +413,7 @@ function handle(ws, msg) {
 
 function sanitizeBoard(board) {
   const out = {};
-  for (const id of ['lan-hill', 'lan-hwy', 'lan-city']) {
+  for (const id of ['lan-hill', 'lan-ring', 'lan-suburb', 'lan-city']) {
     const list = Array.isArray(board[id]) ? board[id].slice(0, 20) : [];
     out[id] = list.map(e => ({
       name: String(e && e.name || '玩家').slice(0, 12),
